@@ -46,8 +46,9 @@ let finnhubWs = null;
 let isConnected = false;
 let reconnectTimer = null;
 let reconnectAttempts = 0;
-const MAX_RECONNECT_ATTEMPTS = 50;
-const BASE_RECONNECT_DELAY = 2000;
+let connectTime = null;           // Tracks when the connection was last established
+const MAX_RECONNECT_ATTEMPTS = 5; // Stop after 5 failures and fall back to simulated
+const BASE_RECONNECT_DELAY = 3000;
 
 // Socket.IO server reference (set by init)
 let ioServer = null;
@@ -238,19 +239,27 @@ function connectFinnhub() {
 
   finnhubWs.on('open', () => {
     isConnected = true;
-    reconnectAttempts = 0;
+    connectTime = Date.now();
     console.log('  [MarketData] ✅ Finnhub WebSocket connected');
 
-    // Subscribe to all symbols
+    // Subscribe to symbols
     for (const symbol of Object.keys(FINNHUB_SYMBOLS)) {
       finnhubWs.send(JSON.stringify({ type: 'subscribe', symbol }));
     }
     console.log(`  [MarketData] Subscribed to ${Object.keys(FINNHUB_SYMBOLS).length} Finnhub symbols`);
 
-    // Broadcast connection status
     if (ioServer) {
       ioServer.emit('market:status', { connected: true, source: 'FINNHUB_LIVE', symbols: Object.keys(FINNHUB_SYMBOLS).length });
     }
+
+    // Reset reconnect attempts only after the connection is stable for 15+ seconds.
+    // Free Finnhub accounts often drop OANDA subscriptions immediately.
+    setTimeout(() => {
+      if (isConnected) {
+        reconnectAttempts = 0;
+        console.log('  [MarketData] ✅ Finnhub connection stable — reset reconnect counter');
+      }
+    }, 15000);
   });
 
   finnhubWs.on('message', (raw) => {
@@ -260,10 +269,7 @@ function connectFinnhub() {
         for (const trade of data.data) {
           const meta = FINNHUB_SYMBOLS[trade.s];
           if (!meta) continue;
-
           const { entry, alert } = updatePrice(meta.id, trade.p, trade.t, meta);
-
-          // Broadcast to all connected clients
           if (ioServer) {
             ioServer.emit('market:price', entry);
             if (alert) {
@@ -280,7 +286,17 @@ function connectFinnhub() {
 
   finnhubWs.on('close', (code, reason) => {
     isConnected = false;
-    console.warn(`  [MarketData] ⚠️  Finnhub WS closed (code ${code})`);
+    const uptime = connectTime ? Date.now() - connectTime : null;
+    console.warn(`  [MarketData] ⚠️  Finnhub WS closed (code ${code}, uptime: ${uptime ? (uptime/1000).toFixed(1)+'s' : 'N/A'})`);
+
+    // If the connection dropped within 5 seconds of opening, it's likely a
+    // subscription rejection (free plan doesn't support OANDA symbols).
+    // Fall back immediately instead of hammering the API.
+    if (uptime !== null && uptime < 5000) {
+      console.warn('  [MarketData] 🔴 Connection dropped too quickly — free plan may not support these symbols.');
+      reconnectAttempts = MAX_RECONNECT_ATTEMPTS;
+    }
+
     if (ioServer) {
       ioServer.emit('market:status', { connected: false, source: 'DISCONNECTED' });
     }
@@ -290,18 +306,27 @@ function connectFinnhub() {
   finnhubWs.on('error', (err) => {
     console.error('  [MarketData] Finnhub WS error:', err.message);
     isConnected = false;
+    // Rate limited, unauthorized, or forbidden — stop retrying and use simulated feed
+    if (err.message && (err.message.includes('429') || err.message.includes('403') || err.message.includes('401'))) {
+      console.error('  [MarketData] 🔴 Auth/rate-limit error — switching to simulated feed immediately');
+      reconnectAttempts = MAX_RECONNECT_ATTEMPTS;
+    }
   });
 }
 
 function scheduleReconnect() {
   if (reconnectTimer) clearTimeout(reconnectTimer);
+
   if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
-    console.error('  [MarketData] Max reconnection attempts reached — switching to simulated feed');
+    console.warn('  [MarketData] ⚠️  Max reconnection attempts reached — falling back to simulated feed.');
+    console.warn('  [MarketData] 💡 Note: Finnhub free plan does not support OANDA (forex/commodity) WebSocket symbols.');
+    console.warn('  [MarketData] 💡 Simulated feed is active. App remains fully functional with realistic mock prices.');
     startSimulatedFeed();
     return;
   }
 
-  const delay = Math.min(BASE_RECONNECT_DELAY * Math.pow(1.5, reconnectAttempts), 60000);
+  // Exponential backoff: 3s, 6s, 12s, 24s, 48s
+  const delay = Math.min(BASE_RECONNECT_DELAY * Math.pow(2, reconnectAttempts), 60000);
   reconnectAttempts++;
   console.log(`  [MarketData] Reconnecting in ${(delay / 1000).toFixed(1)}s (attempt ${reconnectAttempts}/${MAX_RECONNECT_ATTEMPTS})...`);
 
@@ -355,9 +380,10 @@ function startTwelveDataPolling() {
     return;
   }
 
-  console.log('  [MarketData] Starting TwelveData REST polling for Indian markets (every 10s)');
+  // Free TwelveData plan allows 8 calls/min — poll every 60s to stay safe.
+  console.log('  [MarketData] Starting TwelveData REST polling for Indian markets (every 60s)');
   fetchTwelveData();
-  twelveDataTimer = setInterval(fetchTwelveData, 10000);
+  twelveDataTimer = setInterval(fetchTwelveData, 60000);
 }
 
 // ─── SIMULATED REAL-TIME FEED (Fallback) ───────────────────────────────────────
